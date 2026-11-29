@@ -71,7 +71,7 @@ up() {
 		start_stopped_nodes
 	fi
 	existing=$(node_ids)
-	# containerlab v0.81のdeployは、deploy済みのlabを作り直さず差分だけを適用する。
+	# containerlab v0.81以降のdeployは、deploy済みのlabを作り直さず差分だけを適用する。
 	"$CLAB" deploy --topo "$TOPOLOGY"
 	if [[ $after_boot == 1 && -n $existing ]]; then
 		# deployは動いているノードにリンクを張り直すだけで、exec（IPの付与など）を流さない。
