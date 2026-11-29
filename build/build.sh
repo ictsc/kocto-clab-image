@@ -1,12 +1,17 @@
 #!/bin/bash
-# Flatcarの公式イメージを起動せずにROOTへファイルを書き込む。初回起動の処理（Ignition、machine-id、
-# ROOTの拡張など）を問題VMの初回起動まで残すため。
+# Ubuntu LTSのクラウドイメージを一度だけQEMUで起動し、Docker・containerlabと
+# kocto のファイルを入れた問題VMのディスクを作る。ビルド用の起動の痕跡（machine-id、SSHの鍵、
+# cloud-initの状態など）は消すので、問題VMの初回起動はまだ起動していないイメージと同じになる。
 set -euo pipefail
 
 SRC=${SRC:-/src}
 CACHE=${CACHE:-/cache}
 OUT=${OUT:-/out}
 KOCTO_AUTOLOGIN=${KOCTO_AUTOLOGIN:-1}
+# 作り替えの途中でaptが使う領域を含めた、出来上がるディスクの大きさ。CDIがPVCの大きさまで広げる。
+DISK_SIZE=${DISK_SIZE:-6G}
+TIMEOUT=${TIMEOUT:-5400}
+LOG=${LOG:-$OUT/build-serial.log}
 # shellcheck source=../versions.env
 source "$SRC/versions.env"
 
@@ -29,95 +34,86 @@ fetch() {
 
 mkdir -p "$CACHE" "$OUT"
 
-echo "Verifying Flatcar $FLATCAR_VERSION"
-base=https://$FLATCAR_CHANNEL.release.flatcar-linux.net/amd64-usr/$FLATCAR_VERSION
-image=$CACHE/$FLATCAR_VERSION-$FLATCAR_IMAGE
-key=$CACHE/Flatcar_Image_Signing_Key.asc
-fetch "$base/$FLATCAR_IMAGE" "$image"
-fetch "$base/$FLATCAR_IMAGE.sig" "$image.sig"
-fetch https://www.flatcar.org/security/image-signing-key/Flatcar_Image_Signing_Key.asc "$key"
+echo "Verifying Ubuntu cloud image $UBUNTU_SERIAL"
+base=https://cloud-images.ubuntu.com/releases/$UBUNTU_CODENAME/release-$UBUNTU_SERIAL
+image=$CACHE/ubuntu-$UBUNTU_SERIAL-$UBUNTU_IMAGE
+sums=$CACHE/ubuntu-$UBUNTU_SERIAL-SHA256SUMS
+fetch "$base/$UBUNTU_IMAGE" "$image"
+fetch "$base/SHA256SUMS" "$sums"
+fetch "$base/SHA256SUMS.gpg" "$sums.gpg"
 export GNUPGHOME=$work/gnupg
 mkdir -m 700 "$GNUPGHOME"
-gpg --batch --quiet --import "$key" 2>/dev/null
-# 取得した鍵ファイル自体は信用せず、VALIDSIGの最後の欄（主鍵）を固定値と照合する。
-status=$(gpg --batch --status-fd 1 --verify "$image.sig" "$image" 2>/dev/null || true)
+gpg --batch --quiet --import /usr/share/keyrings/ubuntu-cloudimage-keyring.gpg 2>/dev/null
+status=$(gpg --batch --status-fd 1 --verify "$sums.gpg" "$sums" 2>/dev/null || true)
 primary=$(awk '$2 == "VALIDSIG" { print $NF }' <<<"$status")
-[[ $primary == "$FLATCAR_SIGNING_KEY_FINGERPRINT" ]] ||
-	die "Flatcar image signature was not made by $FLATCAR_SIGNING_KEY_FINGERPRINT"
+[[ $primary == "$UBUNTU_SIGNING_KEY_FINGERPRINT" ]] ||
+	die "SHA256SUMS signature was not made by $UBUNTU_SIGNING_KEY_FINGERPRINT"
+# 署名されたSHA256SUMSと、versions.envに固定した値の両方と照合する。
+grep -q "^$UBUNTU_IMAGE_SHA256 \*$UBUNTU_IMAGE\$" "$sums" ||
+	die "$UBUNTU_IMAGE_SHA256 is not listed for $UBUNTU_IMAGE in SHA256SUMS"
+echo "$UBUNTU_IMAGE_SHA256  $image" | sha256sum --check --quiet -
 
 echo "Verifying containerlab $CONTAINERLAB_VERSION"
 tarball=$CACHE/containerlab_${CONTAINERLAB_VERSION}_linux_amd64.tar.gz
 fetch "https://github.com/srl-labs/containerlab/releases/download/v$CONTAINERLAB_VERSION/containerlab_${CONTAINERLAB_VERSION}_linux_amd64.tar.gz" "$tarball"
 echo "$CONTAINERLAB_SHA256  $tarball" | sha256sum --check --quiet -
 
+echo "Preparing payload"
 stage=$work/rootfs
 cp -a "$SRC/rootfs" "$stage"
 if [[ $KOCTO_AUTOLOGIN == 1 ]]; then
 	cp -a "$SRC/autologin/." "$stage/"
 fi
-# gitは空のディレクトリを残さないため、トポロジーの置き場所はここで作る。
 mkdir -p "$stage/opt/bin" "$stage/opt/kocto/lab"
 tar -xzf "$tarball" -C "$stage/opt/bin" containerlab
-# 配布物はclab_admins向けのsetuid付き。rootのserviceからしか使わないので外す。
 chmod 0755 "$stage/opt/bin/containerlab"
-mkdir -p "$stage/etc/systemd/system/multi-user.target.wants"
-for unit in kocto-clab.service kocto-clab-watch.path; do
-	ln -s "../$unit" "$stage/etc/systemd/system/multi-user.target.wants/$unit"
-done
 
-echo "Converting image to raw"
-disk=$work/disk.raw
-qemu-img convert -f qcow2 -O raw "$image" "$disk"
-read -r start sector < <(sfdisk --json "$disk" |
-	jq -r '.partitiontable as $t | $t.partitions[] | select(.name == "ROOT") | "\(.start) \($t.sectorsize // 512)"')
-[[ -n ${start:-} ]] || die "ROOT partition was not found"
-# e2fsprogsの?offset=指定で、パーティションを切り出さずに直接編集する。
-fs="$disk?offset=$((start * sector))"
+seed=$work/seed
+mkdir "$seed"
+tar -C "$stage" --owner=0 --group=0 --numeric-owner -cf "$seed/payload.tar" .
+cp "$SRC/build/provision.sh" "$SRC/build/finish.sh" "$SRC/versions.env" "$seed/"
+printf 'instance-id: kocto-build\nlocal-hostname: localhost\n' >"$seed/meta-data"
+cat >"$seed/user-data" <<'EOF'
+#cloud-config
+# 既定のubuntuユーザーは作らない。問題VMではcoreを使う。
+users: []
+package_update: false
+package_upgrade: false
+runcmd:
+  - [sh, -c, 'mkdir -p /run/kocto-seed && mount -o ro LABEL=CIDATA /run/kocto-seed && bash /run/kocto-seed/provision.sh || { echo "KOCTO_BUILD FAILED" >/dev/ttyS0; systemctl poweroff; }']
+EOF
+truncate -s 128M "$work/seed.img"
+mkfs.vfat -n CIDATA "$work/seed.img" >/dev/null
+mcopy -i "$work/seed.img" "$seed"/* ::
 
-exists() {
-	debugfs -R "stat $1" "$fs" 2>/dev/null | grep -q '^Inode:'
-}
-
-cmds=$work/debugfs.cmds
-: >"$cmds"
-cd "$stage"
-while IFS= read -r -d '' rel; do
-	path=/${rel#./}
-	[[ $path != *[[:space:]]* ]] || die "path with whitespace is not supported: $path"
-	if [[ -d $rel && ! -L $rel ]]; then
-		if ! exists "$path"; then
-			printf 'mkdir %s\nsif %s mode 040755\nsif %s uid 0\nsif %s gid 0\n' "$path" "$path" "$path" "$path" >>"$cmds"
-		fi
-		continue
-	fi
-	if exists "$path"; then
-		printf 'rm %s\n' "$path" >>"$cmds"
-	fi
-	if [[ -L $rel ]]; then
-		printf 'symlink %s %s\n' "$path" "$(readlink "$rel")" >>"$cmds"
-	else
-		mode=$(printf '0%o' $((0100000 | 0$(stat -c %a "$rel"))))
-		printf 'write %s %s\nsif %s mode %s\nsif %s uid 0\nsif %s gid 0\n' \
-			"$stage/${rel#./}" "$path" "$path" "$mode" "$path" "$path" >>"$cmds"
-	fi
-done < <(find . -mindepth 1 -print0 | LC_ALL=C sort -z)
-cd - >/dev/null
-
-echo "Writing files into ROOT"
-# debugfsは個々のコマンドが失敗しても終了コードが変わらないため、出力で判定する。
-log=$work/debugfs.log
-debugfs -w -f "$cmds" "$fs" >"$log" 2>&1
-if grep -E -i 'error|not found|could not|failed|already exists' "$log" >&2; then
-	die "debugfs reported errors"
+echo "Provisioning in QEMU"
+disk=$work/disk.qcow2
+qemu-img convert -f qcow2 -O qcow2 "$image" "$disk"
+qemu-img resize -q "$disk" "$DISK_SIZE"
+qemu_args=(
+	-machine q35 -smp 2 -m 2048 -display none -serial stdio
+	-drive "if=virtio,file=$disk,format=qcow2,discard=unmap"
+	-drive "if=virtio,file=$work/seed.img,format=raw,readonly=on"
+	-nic "user,model=virtio-net-pci"
+)
+if [[ -w /dev/kvm ]]; then
+	qemu_args+=(-accel kvm -cpu host)
+else
+	qemu_args+=(-accel "tcg,thread=multi,tb-size=256" -cpu max)
 fi
-e2fsck -f -n "$fs" >/dev/null || die "ROOT filesystem check failed"
+timeout "$TIMEOUT" qemu-system-x86_64 "${qemu_args[@]}" </dev/null |
+	tee "$LOG" | grep --line-buffered -a 'KOCTO_BUILD' || true
+grep -a -q 'KOCTO_BUILD OK' "$LOG" || die "provisioning failed, see $LOG"
 
 echo "Compressing image"
-out=$OUT/flatcar-clab.qcow2
-qemu-img convert -c -f raw -O qcow2 "$disk" "$out.part"
+out=$OUT/ubuntu-clab.qcow2
+qemu-img convert -c -f qcow2 -O qcow2 "$disk" "$out.part"
 mv "$out.part" "$out"
 {
-	echo "FLATCAR_VERSION=$FLATCAR_VERSION"
+	echo "UBUNTU_CODENAME=$UBUNTU_CODENAME"
+	echo "UBUNTU_SERIAL=$UBUNTU_SERIAL"
+	echo "UBUNTU_KERNEL=$UBUNTU_KERNEL"
+	echo "DOCKER_VERSION=$DOCKER_VERSION"
 	echo "CONTAINERLAB_VERSION=$CONTAINERLAB_VERSION"
 	echo "KOCTO_AUTOLOGIN=$KOCTO_AUTOLOGIN"
 	echo "SHA256=$(sha256sum "$out" | cut -d' ' -f1)"

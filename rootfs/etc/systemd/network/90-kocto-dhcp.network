@@ -1,0 +1,6 @@
+# NICを付けたVM（作問用など）では、DHCPで設定する。
+[Match]
+Name=en*
+
+[Network]
+DHCP=yes

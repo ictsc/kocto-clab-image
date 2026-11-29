@@ -1,0 +1,14 @@
+[Unit]
+Description=Grow the root partition and filesystem to the disk size
+# Ubuntuではcloud-initがルートを広げるが、userdataのない問題VMでは動かない。
+DefaultDependencies=no
+After=local-fs.target
+Before=docker.service sysinit.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/kocto/bin/kocto-growroot
+
+[Install]
+WantedBy=sysinit.target

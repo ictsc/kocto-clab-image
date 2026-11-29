@@ -1,0 +1,13 @@
+[Unit]
+Description=Generate SSH host keys removed from the image
+# 鍵をイメージに残すと全VMで同じになるため、ビルドの最後に消して起動時に作る。
+# ssh.socketより前に置くとsockets.targetと循環するため、接続で起動するssh.serviceの前だけに置く。
+ConditionPathExists=!/etc/ssh/ssh_host_ed25519_key
+Before=ssh.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/ssh-keygen -A
+
+[Install]
+WantedBy=multi-user.target

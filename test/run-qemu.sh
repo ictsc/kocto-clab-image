@@ -1,10 +1,11 @@
 #!/bin/bash
-# out/flatcar-clab.qcow2をQEMUで起動してゲスト内でCHECKを実行し、「KOCTO_TEST RESULT ok」で合否を決める。
+# out/ubuntu-clab.qcow2（DISKで変えられる）をQEMUで起動してゲスト内でCHECKを実行し、「KOCTO_TEST RESULT ok」で合否を決める。
 #
 # 環境変数:
 #   CHECK      実行する確認スクリプト（必須）
-#   DELIVERY   ignition: Ignitionでunitとして置き、NICを付けて起動する。再起動をまたぐ確認に使う。
-#              serial:   問題VMと同じくuserdataもNICもなしで起動し、自動ログインしたシェルへ送る。
+#   DELIVERY   cloud-init: cloud-initのNoCloudでunitとして置き、NICを付けて起動する。再起動をまたぐ確認に使う。
+#              serial:     問題VMと同じくuserdataもNICもなしで起動し、自動ログインしたシェルへ送る。
+#   DISK       起動するディスク（既定はout/ubuntu-clab.qcow2）
 #   BUNDLE     2本目のディスクとして読み取り専用で付けるbundle
 #   DISK_SIZE  ディスクを広げる大きさ（例: 14G）。空ならイメージの大きさのまま
 #   MEMORY, TIMEOUT, LOG
@@ -15,7 +16,7 @@ OUT=${OUT:-/out}
 CHECK=${CHECK:?CHECK is required}
 DELIVERY=${DELIVERY:-serial}
 BUNDLE=${BUNDLE:-}
-DISK=${DISK:-$OUT/flatcar-clab.qcow2}
+DISK=${DISK:-$OUT/ubuntu-clab.qcow2}
 DISK_SIZE=${DISK_SIZE:-}
 MEMORY=${MEMORY:-1400}
 TIMEOUT=${TIMEOUT:-3600}
@@ -47,23 +48,21 @@ fi
 
 console=/dev/null
 case $DELIVERY in
-ignition)
-	# fw_cfgの名前は、FlatcarとupstreamのIgnitionの両方に合わせる。
-	data_url() {
-		echo "data:;base64,$(base64 -w0 "$1")"
-	}
-	jq -n --arg script "$(data_url "$work/check.sh")" '{
-		ignition: {version: "3.3.0"},
-		storage: {files: [{path: "/opt/kocto-test/check.sh", mode: 493, contents: {source: $script}}]},
-		systemd: {units: [{
-			name: "kocto-test.service",
-			enabled: true,
-			contents: "[Unit]\nAfter=kocto-clab.service\n[Service]\nType=oneshot\nExecStart=/opt/kocto-test/check.sh\nStandardOutput=tty\nStandardError=tty\nTTYPath=/dev/ttyS0\n[Install]\nWantedBy=multi-user.target\n"
-		}]}
-	}' >"$work/config.ign"
+cloud-init)
+	mkdir "$work/seed"
+	printf 'instance-id: kocto-test\n' >"$work/seed/meta-data"
+	jq -n --rawfile script "$work/check.sh" '{
+		write_files: [
+			{path: "/opt/kocto-test/check.sh", permissions: "0755", content: $script},
+			{path: "/etc/systemd/system/kocto-test.service", content: "[Unit]\nAfter=kocto-clab.service\n[Service]\nType=oneshot\nExecStart=/opt/kocto-test/check.sh\nStandardOutput=tty\nStandardError=tty\nTTYPath=/dev/ttyS0\n[Install]\nWantedBy=multi-user.target\n"}
+		],
+		runcmd: [["systemctl", "enable", "kocto-test.service"], ["systemctl", "start", "--no-block", "kocto-test.service"]]
+	}' | { echo '#cloud-config'; cat; } >"$work/seed/user-data"
+	truncate -s 4M "$work/seed.img"
+	mkfs.vfat -n CIDATA "$work/seed.img" >/dev/null
+	mcopy -i "$work/seed.img" "$work/seed/meta-data" "$work/seed/user-data" ::
 	qemu_args+=(
-		-fw_cfg "name=opt/org.flatcar-linux/config,file=$work/config.ign"
-		-fw_cfg "name=opt/com.coreos/config,file=$work/config.ign"
+		-drive "if=virtio,file=$work/seed.img,format=raw,readonly=on"
 		-nic "user,model=virtio-net-pci"
 	)
 	;;
@@ -75,7 +74,10 @@ serial)
 	# エコーされる入力はbase64なので、結果の行と混ざらない。
 	(
 		until grep -a -q '(automatic login)' "$LOG"; do sleep 2; done
-		sleep 5
+		# シェルが入力を読み始める前に送ると、端末の行バッファ（4095文字）で切れる。
+		# bashが入力を待つときに出すbracketed pasteの開始（ESC[?2004h）まで待つ。
+		until grep -a -q $'\e\\[?2004h' "$LOG"; do sleep 2; done
+		sleep 2
 		echo "echo $(base64 -w0 "$work/check.sh") | base64 -d >/tmp/kocto-check.sh && sudo bash /tmp/kocto-check.sh"
 		sleep infinity
 	) >"$console" &
