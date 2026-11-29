@@ -7,8 +7,10 @@ LAB ?=
 BUNDLE_NAME ?= bundle.qcow2
 
 DOCKER_RUN = docker run --rm -v $(CURDIR):/src:ro -v $(CURDIR)/.cache:/cache -v $(CURDIR)/out:/out
-# 引数はrun-qemu.shへ渡す環境変数。KVMがなければTCGで動く。
-QEMU_TEST = $(DOCKER_RUN) $(if $(wildcard /dev/kvm),--device /dev/kvm) $(1) $(BUILDER) /src/test/run-qemu.sh
+# KVMがあれば使い、なければTCGで動く。
+KVM = $(if $(wildcard /dev/kvm),--device /dev/kvm)
+# 引数はrun-qemu.shへ渡す環境変数。
+QEMU_TEST = $(DOCKER_RUN) $(KVM) $(1) $(BUILDER) /src/test/run-qemu.sh
 
 .PHONY: help
 help: ## Display this help
@@ -21,9 +23,9 @@ builder: ## Build the tool image used by the other targets
 	docker build -t $(BUILDER) build/
 
 .PHONY: disk
-disk: builder ## Build out/flatcar-clab.qcow2
+disk: builder ## Build out/ubuntu-clab.qcow2 from the Ubuntu 26.04 LTS cloud image
 	mkdir -p .cache out
-	$(DOCKER_RUN) -e KOCTO_AUTOLOGIN=$(KOCTO_AUTOLOGIN) $(BUILDER) /src/build/build.sh
+	$(DOCKER_RUN) $(KVM) -e KOCTO_AUTOLOGIN=$(KOCTO_AUTOLOGIN) $(BUILDER) /src/build/build.sh
 
 .PHONY: bundle
 bundle: builder ## Build a bundle disk in out/ (BUNDLE_NAME) from LAB (topology.clab.yml and its files)
@@ -33,7 +35,7 @@ bundle: builder ## Build a bundle disk in out/ (BUNDLE_NAME) from LAB (topology.
 		-v $(abspath $(LAB)):/lab:ro $(BUILDER) /src/build/build-bundle.sh /lab /out/$(BUNDLE_NAME)
 
 .PHONY: container-disk
-container-disk: ## Package out/flatcar-clab.qcow2 as a local containerDisk image
+container-disk: ## Package out/ubuntu-clab.qcow2 as a local containerDisk image
 	docker buildx build --platform linux/amd64 --load -t $(IMG) -f Containerfile .
 
 .PHONY: clean
@@ -44,14 +46,22 @@ clean: ## Remove build outputs (downloads in .cache are kept)
 
 .PHONY: test
 test: builder ## Check placing, changing, deleting and re-creating a topology, and a reboot
-	$(call QEMU_TEST,-e DELIVERY=ignition -e CHECK=/src/test/check-lifecycle.sh -e LOG=/out/test-serial.log)
+	$(call QEMU_TEST,-e DELIVERY=cloud-init -e CHECK=/src/test/check-lifecycle.sh -e LOG=/out/test-serial.log)
 
-.PHONY: test-no-ignition
-test-no-ignition: builder ## Check booting without userdata or NIC like a Problem VM
-	$(call QEMU_TEST,-e CHECK=/src/test/check-boot.sh -e LOG=/out/test-serial-no-ignition.log)
+.PHONY: test-no-userdata
+test-no-userdata: builder ## Check booting without userdata or NIC like a Problem VM, on a disk grown to 14G
+	$(call QEMU_TEST,-e DISK_SIZE=14G -e CHECK=/src/test/check-boot.sh -e LOG=/out/test-serial-no-userdata.log)
 
 .PHONY: test-bundle
-test-bundle: builder ## Check deploying from a bundle without userdata or NIC
+test-bundle: bundle-test ## Check deploying from a bundle without userdata or NIC
+	$(call QEMU_TEST,-e BUNDLE=/out/bundle-test.qcow2 -e CHECK=/src/test/check-bundle.sh -e LOG=/out/test-serial-bundle.log)
+
+.PHONY: test-features
+test-features: bundle-features ## Check SRv6, L2TPv3 and other kernel features inside containerlab nodes
+	$(call QEMU_TEST,-e BUNDLE=/out/bundle-features.qcow2 -e CHECK=/src/test/check-features.sh -e LOG=/out/test-serial-features.log)
+
+.PHONY: bundle-test
+bundle-test: builder
 	rm -rf out/bundle-lab
 	mkdir -p out/bundle-lab/configs
 	echo 'hello from bundle' >out/bundle-lab/configs/hello.txt
@@ -64,4 +74,7 @@ test-bundle: builder ## Check deploying from a bundle without userdata or NIC
 		'  links:' \
 		'    - endpoints: ["n1:eth1", "n2:eth1"]' >out/bundle-lab/topology.clab.yml
 	$(MAKE) bundle LAB=out/bundle-lab BUNDLE_NAME=bundle-test.qcow2
-	$(call QEMU_TEST,-e BUNDLE=/out/bundle-test.qcow2 -e CHECK=/src/test/check-bundle.sh -e LOG=/out/test-serial-bundle.log)
+
+.PHONY: bundle-features
+bundle-features: builder
+	$(MAKE) bundle LAB=test/features-lab BUNDLE_NAME=bundle-features.qcow2

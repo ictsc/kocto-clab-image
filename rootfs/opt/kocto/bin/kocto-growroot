@@ -1,0 +1,16 @@
+#!/bin/bash
+# CDIがPVCの大きさまで広げたディスクに合わせて、ルートのパーティションとext4を広げる。毎回の起動で実行する。
+set -euo pipefail
+
+source=$(findmnt --noheadings --output SOURCE /)
+part=${source##*/}
+disk=/dev/$(lsblk --noheadings --nodeps --output PKNAME "$source")
+number=$(cat "/sys/class/block/$part/partition")
+
+# growpartは広げる余地がないと1を返す。
+status=0
+growpart "$disk" "$number" || status=$?
+if [[ $status -ne 0 && $status -ne 1 ]]; then
+	exit "$status"
+fi
+resize2fs "$source"
